@@ -11,12 +11,20 @@ class Indent:
         # assigned line type, or -1 if not assigned yet.
         self.lt = -1
 
-        # how many of the lines start with "EXT." or "INT."
+        # how many of the lines start a scene, e.g. with "EXT." or "INT."
         self.sceneStart = 0
 
-        # how many of the lines have "CUT TO:" or "DISSOLVE TO:"
+        # how many of the lines are transitions, e.g. "CUT TO:"
         self.trans = 0
 
-        # how many of the lines have a form of "^ +\(.*)$", i.e. are most
-        # likely parentheticals
+        # how many of the lines are parentheticals
         self.paren = 0
+
+        # how many of the lines look like character names, and how many of
+        # those are followed by a line with this same indent
+        self.cue = 0
+        self.flatCue = 0
+
+        # how many of the lines follow a character name, i.e. are most
+        # likely dialogue
+        self.speech = 0

@@ -77,3 +77,86 @@ class TextImportMatcher:
 
     def __repr__(self) -> str:
         return self.line.__str__()
+
+
+def importText(tmp_path, text: str, encoding: str = "UTF-8") -> list:
+    u.init()
+    path = tmp_path / "script.txt"
+    path.write_bytes(text.encode(encoding))
+
+    # accept the suggested styles in the "Adjust styles" dialog
+    with mock.patch.object(myimport, "ImportDlg") as dlg:
+        dlg.return_value.ShowModal.return_value = myimport.wx.ID_OK
+        lines = myimport.importTextFile(str(path), mock.Mock())
+
+    return [(line.lt, line.text) for line in lines]
+
+
+def testImportTextActionWithOwnIndentIsNotCharacter(tmp_path) -> None:
+    text = """\
+1     INT. KITCHEN - DAY                                       1
+
+          Mara fills the kettle and stares out of the window
+          at the empty yard.
+
+          The phone rings. She ignores it.
+
+                              MARA
+                    Not today.
+
+                                                            2.
+
+          It rings again.
+"""
+    assert importText(tmp_path, text) == [
+        (screenplay.SCENE, "INT. KITCHEN - DAY"),
+        (screenplay.ACTION, "Mara fills the kettle and stares out of the window"),
+        (screenplay.ACTION, "at the empty yard."),
+        (screenplay.ACTION, "The phone rings. She ignores it."),
+        (screenplay.CHARACTER, "MARA"),
+        (screenplay.DIALOGUE, "Not today."),
+        (screenplay.ACTION, "It rings again."),
+    ]
+
+
+def testImportTextWithoutIndentation(tmp_path) -> None:
+    text = "INT. CAFÉ - DAY\n\nMara waits.\n\nMARA\n(quietly)\nNot today.\n"
+
+    assert importText(tmp_path, text, "cp1252") == [
+        (screenplay.SCENE, "INT. CAFÉ - DAY"),
+        (screenplay.ACTION, "Mara waits."),
+        (screenplay.CHARACTER, "MARA"),
+        (screenplay.PAREN, "(quietly)"),
+        (screenplay.DIALOGUE, "Not today."),
+    ]
+
+
+def testImportFountain(tmp_path) -> None:
+    u.init()
+    path = tmp_path / "script.fountain"
+    path.write_text(
+        "CUT TO:\n\nINT. LAB - DAY #4#\n    \n@McCLANE\n(beat,\nthen)\n"
+        "Line one.\n[[check]]\nLine two.\n\t\n!BANG\nA door slams.\n\nTHE END",
+        encoding="utf-8-sig",
+    )
+    options = [mock.Mock(selected=s) for s in (True, False, True, True)]
+
+    with mock.patch.object(
+        myimport.misc, "CheckBoxItem", side_effect=options
+    ), mock.patch.object(myimport.misc, "CheckBoxDlg") as dlg:
+        dlg.return_value.ShowModal.return_value = myimport.wx.ID_OK
+        lines, _ = myimport.importFountain(str(path), mock.Mock(), [[]])
+
+    assert [(line.lt, line.text) for line in lines if line.text] == [
+        (screenplay.TRANSITION, "CUT TO:"),
+        (screenplay.SCENE, "INT. LAB - DAY"),
+        (screenplay.CHARACTER, "McCLANE"),
+        (screenplay.PAREN, "(beat,"),
+        (screenplay.PAREN, "then)"),
+        (screenplay.DIALOGUE, "Line one."),
+        (screenplay.NOTE, "check"),
+        (screenplay.DIALOGUE, "Line two."),
+        (screenplay.ACTION, "BANG"),
+        (screenplay.ACTION, "A door slams."),
+        (screenplay.ACTION, "THE END"),
+    ]

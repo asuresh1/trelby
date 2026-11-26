@@ -6,7 +6,7 @@ import trelby.util as util
 
 
 class ImportDlg(wx.Dialog):
-    def __init__(self, parent, indents, SCENE_ACTION, IGNORE):
+    def __init__(self, parent, indents, SCENE_ACTION, IGNORE, AUTO):
         wx.Dialog.__init__(
             self, parent, -1, _("Adjust styles"), style=wx.DEFAULT_DIALOG_STYLE
         )
@@ -33,12 +33,13 @@ class ImportDlg(wx.Dialog):
         self.styleCombo = wx.ComboBox(self, -1, style=wx.CB_READONLY)
 
         self.styleCombo.Append(_("Scene / Action"), SCENE_ACTION)
+        self.styleCombo.Append(_("Detect from content"), AUTO)
         for t in config.getTIs():
             self.styleCombo.Append(t.name, t.lt)
 
         self.styleCombo.Append(_("Ignore"), IGNORE)
 
-        util.setWH(self.styleCombo, w=150)
+        util.setWH(self.styleCombo, w=200)
 
         hsizer.Add(self.styleCombo, 0, wx.LEFT, 10)
 

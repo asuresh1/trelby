@@ -1,3 +1,4 @@
+import codecs
 import io
 import re
 import zipfile
@@ -23,6 +24,72 @@ SCENE_ACTION = -2
 # special linetype that means don't import those lines; useful for page
 # numbers etc
 IGNORE = -3
+
+# special linetype that means that indentation doesn't tell the element
+# type, so it's detected separately for each line from its content
+AUTO = -4
+
+SCENE_RE = re.compile(r"^(INT\.?/EXT|EXT\.?/INT|I/E|INT|EXT|EST)[ .]", re.IGNORECASE)
+
+# scene heading with scene numbers on one or both sides, as found in
+# shooting scripts
+NUMBERED_SCENE_RE = re.compile(
+    r"^(?:[A-Z]?\d+[A-Z]?\.?\s+)?"
+    r"((?:INT\.?/EXT|EXT\.?/INT|I/E|INT|EXT|EST)[ .].*?)"
+    r"(?:\s{2,}[A-Z]?\d+[A-Z]?\.?)?$"
+)
+
+TRANSITION_RE = re.compile(
+    r"^([A-Z ]+ TO:|(SMASH |MATCH |JUMP )?CUT TO BLACK[.:]?|"
+    r"FADE (IN|OUT)[.:]?|FADE TO BLACK[.:]?|DISSOLVE[.:])$"
+)
+
+# page numbers and page break markers left over from paginated sources
+PAGE_FURNITURE_RE = re.compile(
+    r"^(\(MORE\)|\(CONTINUED\)|([A-Z]?\d+\s+)?CONTINUED:(\s*\(\d+\))?(\s+[A-Z]?\d+)?|"
+    r"\d{1,3}[A-Z]?\.)$"
+)
+
+
+# load a plain text file, which may use some other encoding than UTF-8.
+# returns None on errors.
+def loadText(fileName, frame):
+    data = util.loadFile(fileName, frame, -1, True)
+
+    if data == None:
+        return None
+
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = data.decode("UTF-16", "replace")
+    else:
+        try:
+            text = data.decode("UTF-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1252", "replace")
+
+    return util.fixNL(text).replace("\xa0", " ")
+
+
+# True if s (stripped) looks like a character name above dialogue.
+def looksLikeCue(s):
+    if SCENE_RE.match(s) or TRANSITION_RE.match(s) or s.startswith("("):
+        return False
+
+    # remove extensions like (V.O.) or (cont'd)
+    name = re.sub(r"\s*\([^()]*\)", "", s).strip()
+
+    if not name or len(name) > 40 or len(name.split()) > 5:
+        return False
+
+    # allow names like McCLANE
+    if not re.sub(r"\bMa?c(?=[A-Z])", "MC", name).isupper():
+        return False
+
+    if name[-1] in "!?,:;-":
+        return False
+
+    # a final period is only fine in abbreviations like JR.
+    return not (name[-1] == "." and len(name.split()[-1]) > 4)
 
 
 # like importTextFile, but for Adobe Story files.
@@ -437,14 +504,14 @@ def importFountain(fileName, frame, titlePages):
             s = style.sub(r"\1", s)
         return s.replace(literalstar, "*")
 
-    data = util.loadFile(fileName, frame, -1)
+    data = loadText(fileName, frame)
 
     if data == None:
-        return None
+        return None, titlePages
 
     if len(data) == 0:
         wx.MessageBox(_("File is empty."), _("Error"), wx.OK, frame)
-        return None
+        return None, titlePages
 
     inf = []
     inf.append(misc.CheckBoxItem(_("Import titles to title page.")))
@@ -465,120 +532,122 @@ def importFountain(fileName, frame, titlePages):
     removeMarkdown = inf[2].selected
     importSectSyn = inf[3].selected
 
-    # pre-process data - fix newlines, remove boneyard.
-    data = util.fixNL(data)
+    # pre-process data - remove boneyard.
     data = boneyard_re.sub("", data)
     prelines = data.split("\n")
-    for i in range(len(prelines)):
-        try:
-            util.toLatin1(prelines[i])
-        except:
-            prelines[i] = util.cleanInput("" + prelines[i].decode("UTF-8", "ignore"))
-    lines = []
 
     tabWidth = 4
     lns = []
     TWOSPACE = "  "
     skipone = False
 
-    # First check if title lines are present:
+    # First check if title lines are present. They're the first block of
+    # lines, and the first one has to start with a known title page key.
     c = 0
-    while c < len(prelines):
-        if prelines[c] != "":
-            c = c + 1
-        else:
-            break
+    while c < len(prelines) and prelines[c].strip() != "":
+        c += 1
 
-    # prelines[0:i] are the first bunch of lines, that could be titles.
-    # Our check for title is simple:
-    #   - the line does not start with 'fade'
-    #   - the first line has a single ':'
+    titleKeys = re.compile(
+        r"^(title|credit|authors?|source|notes|draft date|date|contact|"
+        r"copyright|revision)\s*:",
+        re.IGNORECASE,
+    )
+    titleLines = []
 
-    if c > 0:
-        l = util.toInputStr(prelines[0].expandtabs(tabWidth).lstrip().lower())
-        if not l.startswith("fade") and l.count(":") == 1:
-            # these are title lines. Now do what the user requested.
-            if importTitlePage:
-                # Extract usable title page lines
-                kwPattern = re.compile(r"^([A-za-z][^:]+:)")
-                continuePattern = re.compile(
-                    r"^\s\s\s+"
-                )  # line begins with 3 or more spaces
-                titleIdx = 0
-                gatheredTitles = []
-                rejects = []
-                l = prelines[0]
-                while l != "":
-                    match = kwPattern.split(l)
-                    match = [ll.strip() for ll in match]
-                    if len(match) == 3:  # keyword line
-                        if match[2] == "":
-                            follows = []
-                            titleIdx += 1  # gather indented prelines
-                            nextline = continuePattern.match(prelines[titleIdx])
-                            while nextline:
-                                follows.append(prelines[titleIdx].strip("_* \t"))
-                                titleIdx += 1
-                                nextline = continuePattern.match(prelines[titleIdx])
-                            titleIdx -= 1
-                            gatheredTitles.append([match[1], follows])
-                        else:
-                            gatheredTitles.append([match[1], [match[2].strip("_* \t")]])
-                    else:
-                        l += TWOSPACE
-                        rejects.append(l)
-                    titleIdx += 1
-                    l = prelines[titleIdx]
-                # replace default titles with imported ones
-                leftX = 15.0
-                leftY = 220.0
-                centreX = 0.0
-                centreY = 150.0
-                for t in gatheredTitles:
-                    titlenr = -1
-                    if t[0] == "Title:":
-                        titlenr = 0
-                    elif t[0] == "Author:" or t[0] == "Authors:":
-                        titlenr = 1
-                        t[1] = ["by", ""] + t[1]
-                    elif t[0] == "Contact:":
-                        titlenr = 2
-                    else:
-                        titlenr = len(titlePages[0])
-                        if t[0] == "Credit:" or t[0] == "Source:":
-                            centred = True
-                            thisX = centreX
-                            thisY = centreY
-                            centreY += 5
-                        else:
-                            centred = False
-                            thisX = leftX
-                            thisY = leftY
-                            leftY -= 5
-                        if len(t[1]) == 1:
-                            newItems = [t[0] + " " + t[1][0]]
-                        else:
-                            newItems = [t[0]] + t[1]
-                        newTitleString = titles.TitleString(
-                            newItems, y=thisY, isCentered=centred
-                        )
-                        titlePages[0].append(newTitleString)
-                        continue
-                    targetTitle = titlePages[0][titlenr]
-                    targetTitle.items = t[1]
-                # user might request that titles go into both title page & script
-                if not importTitles:
-                    rejects += prelines[c + 1 :]
-                    prelines = rejects
-            if importTitles:
-                # add TWOSPACE to all the title lines.
-                for i in range(c):
-                    prelines[i] += TWOSPACE
-            elif not importTitlePage:
-                # remove these lines
-                prelines = prelines[c + 1 :]
+    if c > 0 and titleKeys.match(prelines[0]):
+        titleLines = prelines[:c]
+        prelines = prelines[c + 1 :]
 
-    for l in prelines:
+    if titleLines and importTitlePage:
+        # list of [key, values]
+        gatheredTitles = []
+
+        for l in titleLines:
+            match = re.match(r"^([^\s:][^:]*):(.*)$", l)
+            if match:
+                value = match.group(2).strip("_* \t")
+                gatheredTitles.append(
+                    [match.group(1).strip() + ":", [value] if value else []]
+                )
+            else:
+                gatheredTitles[-1][1].append(l.strip("_* \t"))
+
+        if not titlePages:
+            titlePages.append([])
+
+        # replace default titles with imported ones
+        leftX = 15.0
+        leftY = 220.0
+        centreX = 0.0
+        centreY = 150.0
+        for key, items in gatheredTitles:
+            if not items:
+                continue
+
+            lkey = key.lower()
+            titlenr = {
+                "title:": 0,
+                "author:": 1,
+                "authors:": 1,
+                "contact:": 2,
+            }.get(lkey)
+
+            if titlenr == 1:
+                items = ["by", ""] + items
+
+            if titlenr is not None and titlenr < len(titlePages[0]):
+                titlePages[0][titlenr].items = items
+                continue
+
+            if lkey in ("credit:", "source:"):
+                centred = True
+                thisX = centreX
+                thisY = centreY
+                centreY += 5
+            else:
+                centred = False
+                thisX = leftX
+                thisY = leftY
+                leftY -= 5
+
+            if len(items) == 1:
+                newItems = [key + " " + items[0]]
+            else:
+                newItems = [key] + items
+
+            titlePages[0].append(
+                titles.TitleString(newItems, y=thisY, isCentered=centred)
+            )
+
+    if titleLines and importTitles:
+        for l in titleLines:
+            lns.append(
+                Line(
+                    screenplay.LB_FORCED,
+                    screenplay.ACTION,
+                    util.toInputStr(l.expandtabs(tabWidth)),
+                )
+            )
+        lns.append(Line(screenplay.LB_FORCED, screenplay.ACTION, ""))
+
+    # multi-line notes are joined into one line
+    joined = []
+    i = 0
+    while i < len(prelines):
+        l = prelines[i]
+        if l.lstrip().startswith("[[") and "]]" not in l:
+            end = i + 1
+            while end < len(prelines) and "]]" not in prelines[end]:
+                end += 1
+            if end < len(prelines):
+                l = " ".join(x.strip() for x in prelines[i : end + 1] if x.strip())
+                i = end
+        joined.append(l)
+        i += 1
+
+    lines = []
+
+    for l in joined:
         if l != TWOSPACE:
             lines.append(util.toInputStr(l.expandtabs(tabWidth)))
         else:
@@ -586,40 +655,35 @@ def importFountain(fileName, frame, titlePages):
 
     linesLen = len(lines)
 
+    speechTypes = (screenplay.CHARACTER, screenplay.PAREN, screenplay.DIALOGUE)
+
     def isPrevEmpty():
-        if lns and lns[-1].text == "":
+        if not lns:
             return True
+        return lns[-1].text == "" or lns[-1].lt == screenplay.NOTE
+
+    def isInSpeech():
+        # notes may appear in the middle of dialogue, so look past them
+        for ln in reversed(lns):
+            if ln.lt != screenplay.NOTE:
+                return ln.text != "" and ln.lt in speechTypes
         return False
 
-    def isPrevType(ltype):
-        return lns and lns[-1].lt == ltype
-
-    # looks ahead to check if next line is not empty
+    # looks ahead to check if next line is empty
     def isNextEmpty(i):
-        return i + 1 < len(lines) and lines[i + 1] == ""
+        return i + 1 >= len(lines) or lines[i + 1].strip() == ""
 
-    def getPrevType():
-        if lns:
-            return lns[-1].lt
-        else:
-            return screenplay.ACTION
-
-    def isParen(s):
-        return s.startswith("(") and s.endswith(")")
+    def isParenOpen():
+        if not lns or lns[-1].lt != screenplay.PAREN:
+            return False
+        return not lns[-1].text.endswith(")")
 
     def isScene(s):
         if s.endswith(TWOSPACE):
             return False
         if s.startswith(".") and not s.startswith(".."):
             return True
-        tmp = s.upper()
-        if (
-            re.match(r"^(INT|EXT|EST)[ .]", tmp)
-            or re.match(r"^(INT\.?/EXT\.?)[ .]", tmp)
-            or re.match(r"^I/E[ .]", tmp)
-        ):
-            return True
-        return False
+        return bool(SCENE_RE.match(s))
 
     def isTransition(s):
         return (s.isupper() and s.endswith("TO:")) or (
@@ -631,6 +695,12 @@ def importFountain(fileName, frame, titlePages):
 
     def isPageBreak(s):
         return s.startswith("===") and s.lstrip("=") == ""
+
+    def isCharacter(s):
+        if s.startswith("@"):
+            return True
+        # extensions like (on radio) may be in lower case
+        return s.split("(")[0].isupper() and not s.startswith(">")
 
     def isNote(s):
         return s.startswith("[[") and s.endswith("]]")
@@ -648,82 +718,86 @@ def importFountain(fileName, frame, titlePages):
             continue
 
         s = lines[i]
-        sl = s.lstrip()
+        sl = s.strip()
         # mark as ACTION by default.
         line = Line(screenplay.LB_FORCED, screenplay.ACTION, s)
 
-        # Start testing lines for element type. Go in order:
-        # Scene Character, Paren, Dialog, Transition, Note.
-
-        if s == "" or isCentered(s) or isPageBreak(s):
-            # do nothing - import as action.
-            pass
-
-        elif s == TWOSPACE:
-            line.lt = getPrevType()
-
-        elif isScene(s):
-            line.lt = screenplay.SCENE
-            if sl.startswith("."):
-                line.text = sl[1:]
+        # Start testing lines for element type. The order matters.
+        if sl == "":
+            # two spaces keep an empty line inside dialogue. any other
+            # whitespace-only line is just an empty line.
+            if s == TWOSPACE and isInSpeech():
+                line.lt = screenplay.DIALOGUE
+                line.text = TWOSPACE
             else:
-                line.text = sl
-
-        elif isTransition(sl) and isPrevEmpty() and isNextEmpty(i):
-            line.lt = screenplay.TRANSITION
-            if line.text.startswith(">"):
-                line.text = sl[1:].lstrip()
-
-        elif s.isupper() and isPrevEmpty() and not isNextEmpty(i):
-            line.lt = screenplay.CHARACTER
-            if s.endswith(TWOSPACE):
-                line.lt = screenplay.ACTION
-
-        elif isParen(sl) and (
-            isPrevType(screenplay.CHARACTER) or isPrevType(screenplay.DIALOGUE)
-        ):
-            line.lt = screenplay.PAREN
-
-        elif (
-            isPrevType(screenplay.CHARACTER)
-            or isPrevType(screenplay.DIALOGUE)
-            or isPrevType(screenplay.PAREN)
-        ):
-            line.lt = screenplay.DIALOGUE
+                line.text = ""
 
         elif isNote(sl):
             line.lt = screenplay.NOTE
-            line.text = sl.strip("[]")
+            line.text = sl[2:-2].strip()
 
-        elif isSection(s) or isSynopsis(s):
+        elif isSection(sl) or isSynopsis(sl):
             if not importSectSyn:
                 if isNextEmpty(i):
                     skipone = True
                 continue
 
             line.lt = screenplay.NOTE
-            line.text = sl.lstrip("=#")
+            line.text = sl.lstrip("=#").strip()
 
-        if line.text == TWOSPACE:
-            pass
+        elif isCentered(sl):
+            # we don't support center align, so simply add required indent.
+            tmp = sl[1:-1].strip()
+            width = frame.panel.ctrl.sp.cfg.getType(screenplay.ACTION).width
+            if len(tmp) < width:
+                tmp = " " * ((width - len(tmp)) // 2) + tmp
+            line.text = tmp
 
-        elif line.lt != screenplay.ACTION:
-            line.text = line.text.lstrip()
+        elif isPageBreak(sl):
+            # do nothing - import as action.
+            line.text = sl
+
+        elif isInSpeech():
+            if sl.startswith("(") or isParenOpen():
+                line.lt = screenplay.PAREN
+            else:
+                line.lt = screenplay.DIALOGUE
+                if sl.startswith("~"):
+                    sl = sl[1:]
+            line.text = sl
+
+        elif sl.startswith("!"):
+            line.text = s.replace("!", "", 1).rstrip()
+
+        elif isScene(sl) and (isPrevEmpty() or sl.isupper() or sl.startswith(".")):
+            line.lt = screenplay.SCENE
+            if sl.startswith("."):
+                sl = sl[1:]
+            # remove scene numbers, e.g. #12A#
+            line.text = re.sub(r"\s*#[\w.-]+#$", "", sl)
+
+        elif isTransition(sl) and isPrevEmpty() and isNextEmpty(i):
+            line.lt = screenplay.TRANSITION
+            if sl.startswith(">"):
+                sl = sl[1:].lstrip()
+            line.text = sl
+
+        elif (
+            isCharacter(sl)
+            and isPrevEmpty()
+            and not isNextEmpty(i)
+            and not s.endswith(TWOSPACE)
+        ):
+            line.lt = screenplay.CHARACTER
+            line.text = sl[1:] if sl.startswith("@") else sl
 
         else:
-            tmp = line.text.rstrip()
-            # we don't support center align, so simply add required indent.
-            if isCentered(tmp):
-                tmp = tmp[1:-1].strip()
-                width = frame.panel.ctrl.sp.cfg.getType(screenplay.ACTION).width
-                if len(tmp) < width:
-                    tmp = " " * ((width - len(tmp)) // 2) + tmp
-            line.text = tmp
+            line.text = s.rstrip()
 
         if removeMarkdown:
             line.text = unmarkdown(line.text)
             if line.lt == screenplay.CHARACTER and line.text.endswith("^"):
-                line.text = line.text[:-1]
+                line.text = line.text[:-1].rstrip()
 
         lns.append(line)
 
@@ -764,7 +838,7 @@ def importFountain(fileName, frame, titlePages):
 # contains at least one line.
 def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
 
-    data = util.loadFile(fileName, frame, -1)
+    data = loadText(fileName, frame)
 
     if data == None:
         return None
@@ -774,86 +848,35 @@ def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
 
         return None
 
-    data = util.fixNL(data)
-    lines = data.split("\n")
+    # some scripts saved from web pages still contain formatting tags
+    data = re.sub(r"</?(b|i|u|pre|html|body)>", "", data, flags=re.IGNORECASE)
+
+    # form feeds separate pages in text extracted from PDF files
+    lines = data.replace("\f", "\n").split("\n")
 
     tabWidth = 4
-
-    # key = indent level, value = Indent
-    indDict = {}
 
     for i in range(len(lines)):
         s = util.toInputStr(lines[i].rstrip().expandtabs(tabWidth))
 
-        # don't count empty lines towards indentation statistics
-        if s.strip() == "":
-            lines[i] = ""
+        if s.strip() == "" or PAGE_FURNITURE_RE.match(s.strip()):
+            s = ""
+        else:
+            # remove scene numbers, keeping the indentation
+            m = NUMBERED_SCENE_RE.match(s.strip())
+            if m and m.group(1) != s.strip():
+                s = " " * util.countInitial(s, " ") + m.group(1)
 
-            continue
-
-        cnt = util.countInitial(s, " ")
-
-        ind = indDict.get(cnt)
-        if not ind:
-            ind = Indent(cnt)
-            indDict[cnt] = ind
-
-        tmp = s.upper()
-
-        if util.multiFind(tmp, ["EXT.", "INT."]):
-            ind.sceneStart += 1
-
-        if util.multiFind(tmp, ["CUT TO:", "DISSOLVE TO:"]):
-            ind.trans += 1
-
-        if re.match(r"^ +\(.*\)$", tmp):
-            ind.paren += 1
-
-        ind.lines.append(s.lstrip())
         lines[i] = s
+
+    indDict = analyzeIndents(lines)
 
     if len(indDict) == 0:
         wx.MessageBox(_("File contains only empty lines."), _("Error"), wx.OK, frame)
 
         return None
 
-    # scene/action indent
-    setType(SCENE_ACTION, indDict, lambda v: v.sceneStart)
-
-    # indent with most lines is dialogue in non-pure-action scripts
-    setType(screenplay.DIALOGUE, indDict, lambda v: len(v.lines))
-
-    # remaining indent with lines is character most likely
-    setType(screenplay.CHARACTER, indDict, lambda v: len(v.lines))
-
-    # transitions
-    setType(screenplay.TRANSITION, indDict, lambda v: v.trans)
-
-    # parentheticals
-    setType(screenplay.PAREN, indDict, lambda v: v.paren)
-
-    # some text files have this type of parens:
-    #
-    #        JOE
-    #      (smiling and
-    #       hopping along)
-    #
-    # this handles them.
-    parenIndent = findIndent(indDict, lambda v: v.lt == screenplay.PAREN)
-    if parenIndent != -1:
-        paren2Indent = findIndent(
-            indDict, lambda v, var: (v.lt == -1) and (v.indent == var), parenIndent + 1
-        )
-
-        if paren2Indent != -1:
-            indDict[paren2Indent].lt = screenplay.PAREN
-
-    # set line type to ACTION for any indents not recognized
-    for v in indDict.values():
-        if v.lt == -1:
-            v.lt = screenplay.ACTION
-
-    dlg = ImportDlg(frame, list(indDict.values()), SCENE_ACTION, IGNORE)
+    dlg = ImportDlg(frame, list(indDict.values()), SCENE_ACTION, IGNORE, AUTO)
 
     if dlg.ShowModal() != wx.ID_OK:
         dlg.Destroy()
@@ -862,43 +885,91 @@ def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
 
     dlg.Destroy()
 
+    # without empty lines, we have to guess where dialogue ends
+    hasEmptyLines = sum(not s for s in lines) * 10 > len(lines)
+
     ret = []
+
+    # state used for lines whose type is detected from content
+    inSpeech = False
+    inParen = False
 
     for i in range(len(lines)):
         s = lines[i]
         cnt = util.countInitial(s, " ")
-        s = s.lstrip()
-        sUp = s.upper()
+        s = s.strip()
 
-        if s:
-            lt = indDict[cnt].lt
-
-            if lt == IGNORE:
-                continue
-
-            if lt == SCENE_ACTION:
-                if s.startswith("EXT.") or s.startswith("INT."):
-                    lt = screenplay.SCENE
-                else:
-                    lt = screenplay.ACTION
-
-            if ret and (ret[-1].lt != lt):
+        if not s:
+            if ret:
                 ret[-1].lb = screenplay.LB_LAST
 
-            if lt == screenplay.CHARACTER:
-                if sUp.endswith("(CONT'D)"):
-                    s = sUp[:-8].rstrip()
+            inSpeech = inParen = False
 
-            elif lt == screenplay.PAREN:
-                if s == "(continuing)":
-                    s = ""
+            continue
 
-            if s:
-                line = screenplay.Line(screenplay.LB_SPACE, lt, s)
-                ret.append(line)
+        lt = indDict[cnt].lt
 
-        elif ret:
-            ret[-1].lb = screenplay.LB_LAST
+        if lt == IGNORE:
+            continue
+
+        if lt == AUTO:
+            nextLine = lines[i + 1].strip() if i + 1 < len(lines) else ""
+
+            if SCENE_RE.match(s) and (not inSpeech or s.isupper()):
+                lt = screenplay.SCENE
+            elif TRANSITION_RE.match(s):
+                lt = screenplay.TRANSITION
+            elif (
+                looksLikeCue(s)
+                and nextLine
+                and not SCENE_RE.match(nextLine)
+                and (not inSpeech or not hasEmptyLines)
+            ):
+                lt = screenplay.CHARACTER
+            elif inSpeech and (inParen or s.startswith("(")):
+                lt = screenplay.PAREN
+            elif inSpeech and not (
+                not hasEmptyLines
+                and len(s) > 45
+                and ret[-1].lt == screenplay.DIALOGUE
+                and ret[-1].text.endswith((".", "!", "?"))
+            ):
+                lt = screenplay.DIALOGUE
+            else:
+                lt = screenplay.ACTION
+
+        elif lt == SCENE_ACTION:
+            if SCENE_RE.match(s) and s.split()[0].isupper():
+                lt = screenplay.SCENE
+            elif TRANSITION_RE.match(s):
+                lt = screenplay.TRANSITION
+            else:
+                lt = screenplay.ACTION
+
+        inSpeech = lt in (screenplay.CHARACTER, screenplay.PAREN, screenplay.DIALOGUE)
+        inParen = lt == screenplay.PAREN and not s.endswith(")")
+
+        if ret:
+            prev = ret[-1]
+
+            # these never continue from the previous line
+            if (
+                (prev.lt != lt)
+                or lt in (screenplay.SCENE, screenplay.CHARACTER, screenplay.TRANSITION)
+                or (lt == screenplay.PAREN and prev.text.endswith(")"))
+            ):
+                prev.lb = screenplay.LB_LAST
+
+        if lt == screenplay.CHARACTER:
+            if s.upper().endswith("(CONT'D)"):
+                s = s.upper()[:-8].rstrip()
+
+        elif lt == screenplay.PAREN:
+            if s == "(continuing)":
+                s = ""
+
+        if s:
+            ret.append(screenplay.Line(screenplay.LB_SPACE, lt, s))
 
     if len(ret) == 0:
         ret.append(screenplay.Line(screenplay.LB_LAST, screenplay.ACTION))
@@ -909,32 +980,77 @@ def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
     return ret
 
 
-# go through indents, find the one with maximum value in something, and
-# set its linetype to given lt.
-def setType(lt, indDict, func):
-    maxCount = 0
-    found = -1
+# group the lines of a text file by their indentation, and guess the line
+# type of each group from what the lines in it look like. returns a dict
+# with indent level as the key and Indent as the value.
+def analyzeIndents(lines):
+    indDict = {}
 
-    for v in indDict.values():
-        # don't touch indents already set
-        if v.lt != -1:
+    # is the previous line a part of a speech (character name or what
+    # follows it without an empty line in between)
+    inSpeech = False
+    inParen = False
+
+    for i, s in enumerate(lines):
+        if not s:
+            inSpeech = inParen = False
+
             continue
 
-        val = func(v)
+        cnt = util.countInitial(s, " ")
+        text = s.strip()
 
-        if val > maxCount:
-            maxCount = val
-            found = v.indent
+        ind = indDict.get(cnt)
+        if not ind:
+            ind = Indent(cnt)
+            indDict[cnt] = ind
 
-    if found != -1:
-        indDict[found].lt = lt
+        ind.lines.append(text)
 
+        nextLine = lines[i + 1] if i + 1 < len(lines) else ""
+        isCue = bool(
+            looksLikeCue(text) and nextLine and not SCENE_RE.match(nextLine.strip())
+        )
 
-# go through indents calling func(it, *vars) on each. return indent count
-# for the indent func returns True, or -1 if it returns False for each.
-def findIndent(indDict, func, *vars):
+        if isCue:
+            ind.cue += 1
+
+            if util.countInitial(nextLine, " ") == cnt:
+                ind.flatCue += 1
+
+        if SCENE_RE.match(text):
+            ind.sceneStart += 1
+
+        if TRANSITION_RE.match(text):
+            ind.trans += 1
+
+        isParen = inSpeech and (inParen or text.startswith("("))
+
+        if isParen:
+            ind.paren += 1
+        elif inSpeech and not isCue:
+            ind.speech += 1
+
+        inParen = isParen and not text.endswith(")")
+        inSpeech = isCue or (inSpeech and not SCENE_RE.match(text))
+
     for v in indDict.values():
-        if func(v, *vars):
-            return v.indent
+        n = len(v.lines)
 
-    return -1
+        # character names and their dialogue share this indent
+        if v.flatCue and (v.flatCue * 8 >= n):
+            v.lt = AUTO
+        elif v.cue * 2 > n:
+            v.lt = screenplay.CHARACTER
+        elif v.paren * 2 > n:
+            v.lt = screenplay.PAREN
+        elif v.trans * 2 > n:
+            v.lt = screenplay.TRANSITION
+        elif v.speech * 2 > n:
+            v.lt = screenplay.DIALOGUE
+        elif v.sceneStart:
+            v.lt = SCENE_ACTION
+        else:
+            v.lt = screenplay.ACTION
+
+    return indDict
