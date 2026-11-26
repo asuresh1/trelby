@@ -44,11 +44,14 @@ TRANSITION_RE = re.compile(
     r"FADE (IN|OUT)[.:]?|FADE TO BLACK[.:]?|DISSOLVE[.:])$"
 )
 
-# page numbers and page break markers left over from paginated sources
-PAGE_FURNITURE_RE = re.compile(
-    r"^(\(MORE\)|\(CONTINUED\)|([A-Z]?\d+\s+)?CONTINUED:(\s*\(\d+\))?(\s+[A-Z]?\d+)?|"
-    r"\d{1,3}[A-Z]?\.)$"
+# page break markers left over from paginated sources
+PAGE_MARKER_RE = re.compile(
+    r"^(\(MORE\)|\(CONTINUED\)|([A-Z]?\d+\s+)?CONTINUED:(\s*\(\d+\))?(\s+[A-Z]?\d+)?)$"
 )
+
+# page numbers. only to be removed when they stand alone, since a line of
+# dialogue or action can also consist of just a number.
+PAGE_NUMBER_RE = re.compile(r"^\d{1,3}[A-Z]?\.$")
 
 
 # load a plain text file, which may use some other encoding than UTF-8.
@@ -856,10 +859,25 @@ def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
 
     tabWidth = 4
 
+    # True if there's no script text on line i
+    def isEmpty(i):
+        if i < 0 or i >= len(lines):
+            return True
+
+        s = lines[i].strip()
+
+        return not s or bool(PAGE_MARKER_RE.match(s))
+
+    pageNumbers = {
+        i
+        for i in range(len(lines))
+        if PAGE_NUMBER_RE.match(lines[i].strip()) and isEmpty(i - 1) and isEmpty(i + 1)
+    }
+
     for i in range(len(lines)):
         s = util.toInputStr(lines[i].rstrip().expandtabs(tabWidth))
 
-        if s.strip() == "" or PAGE_FURNITURE_RE.match(s.strip()):
+        if s.strip() == "" or i in pageNumbers or PAGE_MARKER_RE.match(s.strip()):
             s = ""
         else:
             # remove scene numbers, keeping the indentation
@@ -931,6 +949,7 @@ def importTextFile(fileName: str, frame: wx.Frame) -> Optional[List[Line]]:
             elif inSpeech and not (
                 not hasEmptyLines
                 and len(s) > 45
+                and ret
                 and ret[-1].lt == screenplay.DIALOGUE
                 and ret[-1].text.endswith((".", "!", "?"))
             ):

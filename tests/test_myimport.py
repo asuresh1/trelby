@@ -131,6 +131,46 @@ def testImportTextWithoutIndentation(tmp_path) -> None:
     ]
 
 
+def testImportTextKeepsNumberInDialogue(tmp_path) -> None:
+    text = """\
+2.
+
+INT. LAB - DAY
+
+                      BOB
+          The answer is
+          42.
+
+(MORE)
+3.
+"""
+    assert importText(tmp_path, text) == [
+        (screenplay.SCENE, "INT. LAB - DAY"),
+        (screenplay.CHARACTER, "BOB"),
+        (screenplay.DIALOGUE, "The answer is"),
+        (screenplay.DIALOGUE, "42."),
+    ]
+
+
+def testImportTextEmptyFirstParenthetical(tmp_path) -> None:
+    u.init()
+    path = tmp_path / "script.txt"
+    text = "This is a long line of text that goes past forty five characters."
+    path.write_text("    (continuing)\n" + text)
+
+    # set styles by hand in the "Adjust styles" dialog
+    def dialog(frame, indents, sceneAction, ignore, auto):
+        for indent in indents:
+            indent.lt = screenplay.PAREN if indent.indent else auto
+
+        return mock.Mock(**{"ShowModal.return_value": myimport.wx.ID_OK})
+
+    with mock.patch.object(myimport, "ImportDlg", side_effect=dialog):
+        lines = myimport.importTextFile(str(path), mock.Mock())
+
+    assert [line.text for line in lines] == [text]
+
+
 def testImportFountain(tmp_path) -> None:
     u.init()
     path = tmp_path / "script.fountain"
